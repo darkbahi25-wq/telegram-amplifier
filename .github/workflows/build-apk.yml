@@ -1,0 +1,136 @@
+name: Build Telegram APK (Amplifier)
+
+# Push this folder to a GitHub repo (public or private) and this workflow
+# clones DrKLO/Telegram, applies the Amplifier patch, builds the APK and
+# leaves it in the run's Artifacts. Nothing else to do.
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      upstream_sha:
+        description: "DrKLO/Telegram commit to build"
+        required: true
+        default: "4a0740dc2a41e53bbb563eee9dafdcf3999bb8d7"
+      abis:
+        description: "ABIs to build, comma separated"
+        required: true
+        default: "arm64-v8a"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  UPSTREAM_URL: https://github.com/DrKLO/Telegram.git
+  UPSTREAM_SHA: ${{ github.event.inputs.upstream_sha || '4a0740dc2a41e53bbb563eee9dafdcf3999bb8d7' }}
+  AMP_ABIS: ${{ github.event.inputs.abis || 'arm64-v8a' }}
+  NDK_VERSION: 27.2.12479018
+  CMDLINE_TOOLS_VERSION: "15859902"
+
+jobs:
+  build:
+    name: Build APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    steps:
+      - name: Checkout this repo
+        uses: actions/checkout@v4
+
+      - name: Locate the Android SDK
+        run: |
+          if [ -z "$ANDROID_HOME" ]; then
+            export ANDROID_HOME=/usr/local/lib/android/sdk
+          fi
+          echo "ANDROID_SDK=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "using SDK at $ANDROID_HOME"
+          ls "$ANDROID_HOME"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle (with cache)
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Cache Android NDK and CMake
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.ANDROID_SDK }}/ndk/${{ env.NDK_VERSION }}
+            ${{ env.ANDROID_SDK }}/cmake/3.22.1
+          key: android-ndk-${{ env.NDK_VERSION }}-cmake-3.22.1-v1
+
+      - name: Install Android SDK packages
+        run: |
+          set -e
+          export ANDROID_HOME="$ANDROID_SDK"
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            echo "cmdline-tools not found, downloading them"
+            curl -fsSL "https://dl.google.com/android/repository/commandlinetools-linux-${CMDLINE_TOOLS_VERSION}_latest.zip" -o /tmp/clt.zip
+            unzip -q /tmp/clt.zip -d /tmp/clt
+            mkdir -p "$ANDROID_HOME/cmdline-tools"
+            rm -rf "$ANDROID_HOME/cmdline-tools/latest"
+            mv /tmp/clt/cmdline-tools "$ANDROID_HOME/cmdline-tools/latest"
+            SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          fi
+          yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+          "$SDKMANAGER" --install \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "platform-tools" \
+            "cmake;3.22.1" \
+            "ndk;${NDK_VERSION}"
+          echo "--- installed ndk ---"
+          ls "$ANDROID_HOME/ndk"
+
+      - name: Clone Telegram at the pinned commit
+        run: |
+          set -e
+          git clone --depth 1 "$UPSTREAM_URL" upstream
+          cd upstream
+          if git fetch --depth 1 origin "$UPSTREAM_SHA" && git checkout -q FETCH_HEAD; then
+            echo "checked out pinned commit $UPSTREAM_SHA"
+          else
+            echo "::warning::could not fetch $UPSTREAM_SHA, building the current branch tip instead"
+          fi
+          git log -1 --format='building %H %s'
+          echo "--- submodules ---"
+          git submodule update --init --recursive --depth 1 --shallow-submodules \
+            || git submodule update --init --recursive
+
+      - name: Apply the Amplifier patch
+        run: python3 "$GITHUB_WORKSPACE/patch/apply_patches.py" "$GITHUB_WORKSPACE/upstream"
+
+      - name: Build the APK
+        run: |
+          set -e
+          export ANDROID_HOME="$ANDROID_SDK"
+          export ANDROID_SDK_ROOT="$ANDROID_SDK"
+          cd upstream
+          chmod +x gradlew
+          ./gradlew --no-daemon --stacktrace \
+            :TMessagesProj_App:assembleAfatDebug \
+            -PAMP_ABIS="$AMP_ABIS"
+
+      - name: Collect the APK
+        run: |
+          set -e
+          mkdir -p out
+          find upstream/TMessagesProj_App/build/outputs/apk -name "*.apk" -exec cp {} out/ \;
+          ls -l out
+          cd out
+          for f in *.apk; do sha256sum "$f" | tee "$f.sha256"; done
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: telegram-amplifier-apk
+          path: out/*
+          if-no-files-found: error
+          retention-days: 30
